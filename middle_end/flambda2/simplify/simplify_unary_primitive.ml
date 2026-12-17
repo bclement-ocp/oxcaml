@@ -169,6 +169,19 @@ let simplify_unbox_number (boxable_number_kind : K.Boxable_number.t) dacc
               ~bound_to:arg
               ~name_mode:(Bound_var.name_mode result_var)))
 
+let define_in_join_analysis result_var define ~arg dacc =
+  DA.map_join_analysis dacc ~f:(fun analysis ->
+      let result_simple =
+        TE.get_canonical_simple_exn (DA.typing_env dacc)
+          ~min_name_mode:Name_mode.in_types (Simple.var result_var)
+      in
+      Simple.pattern_match' result_simple
+        ~const:(fun _const -> analysis)
+        ~symbol:(fun _symbol ~coercion:_ -> analysis)
+        ~var:(fun result_var ~coercion:_ -> define analysis result_var ~arg))
+
+let map_dacc' ~f result = SPR.map_dacc result f
+
 let simplify_untag_immediate dacc ~original_term ~arg ~arg_ty:boxed_number_ty
     ~result_var =
   let result_var' = Bound_var.var result_var in
@@ -180,7 +193,9 @@ let simplify_untag_immediate dacc ~original_term ~arg ~arg_ty:boxed_number_ty
       ~deconstructing:boxed_number_ty ~shape ~result_var ~result_kind
   in
   SPR.map_dacc result (fun dacc ->
-      DA.map_denv dacc ~f:(fun denv ->
+      dacc
+      |> define_in_join_analysis result_var' Join_analysis.define_untag ~arg
+      |> DA.map_denv ~f:(fun denv ->
           DE.add_cse denv
             (P.Eligible_for_cse.create_exn
                (Unary (Tag_immediate, Simple.var result_var')))
@@ -238,24 +253,34 @@ let simplify_relational_primitive dacc ~original_term ~scrutinee ~scrutinee_ty:_
 
 let simplify_is_int ~variant_only dacc ~original_term ~arg:scrutinee
     ~arg_ty:scrutinee_ty ~result_var =
-  if variant_only
-  then
-    simplify_relational_primitive dacc ~original_term ~scrutinee ~scrutinee_ty
-      ~result_var ~add_relation:TE.add_is_int_relation
-  else
-    match T.prove_is_int (DA.typing_env dacc) scrutinee_ty with
-    | Proved b ->
-      let machine_width = DE.machine_width (DA.denv dacc) in
-      let ty = T.this_naked_immediate (Target_ocaml_int.bool machine_width b) in
-      let dacc = DA.add_variable dacc result_var ty in
-      SPR.create original_term ~try_reify:false dacc
-    | Unknown ->
-      SPR.create_unknown dacc ~result_var K.naked_immediate ~original_term
+  (if variant_only
+   then
+     simplify_relational_primitive dacc ~original_term ~scrutinee ~scrutinee_ty
+       ~result_var ~add_relation:TE.add_is_int_relation
+   else
+     match T.prove_is_int (DA.typing_env dacc) scrutinee_ty with
+     | Proved b ->
+       let machine_width = DE.machine_width (DA.denv dacc) in
+       let ty =
+         T.this_naked_immediate (Target_ocaml_int.bool machine_width b)
+       in
+       let dacc = DA.add_variable dacc result_var ty in
+       SPR.create original_term ~try_reify:false dacc
+     | Unknown ->
+       SPR.create_unknown dacc ~result_var K.naked_immediate ~original_term)
+  |> map_dacc'
+       ~f:
+         (define_in_join_analysis (Bound_var.var result_var)
+            Join_analysis.define_is_int ~arg:scrutinee)
 
 let simplify_get_tag dacc ~original_term ~arg:scrutinee ~arg_ty:scrutinee_ty
     ~result_var =
   simplify_relational_primitive dacc ~original_term ~scrutinee ~scrutinee_ty
     ~result_var ~add_relation:TE.add_get_tag_relation
+  |> map_dacc'
+       ~f:
+         (define_in_join_analysis (Bound_var.var result_var)
+            Join_analysis.define_get_tag ~arg:scrutinee)
 
 let simplify_array_length _array_kind dacc ~original_term ~arg:_
     ~arg_ty:array_ty ~result_var =
@@ -1051,6 +1076,11 @@ let simplify_immutable_block_load access_kind ~field ~min_name_mode dacc
         | Values _ -> Scannable Value_only
         | Naked_floats _ -> Float_record
         | Mixed { shape; _ } -> Scannable (Mixed_record shape)
+      in
+      let dacc =
+        define_in_join_analysis (Bound_var.var result_var)
+          (Join_analysis.define_block_load field (KS.kind kind))
+          ~arg dacc
       in
       Simplify_common.add_symbol_projection dacc ~projected_from:arg
         (Symbol_projection.Projection.block_load ~index:field ~block_shape)

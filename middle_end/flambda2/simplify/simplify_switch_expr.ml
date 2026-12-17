@@ -954,6 +954,8 @@ let decide_continuation_specialization0 ~dacc ~switch ~scrutinee =
             match DE.join_analysis denv with
             | None -> `Not_enough_join_info
             | Some join_analysis -> (
+              if Flambda_features.debug_flambda2 ()
+              then Format.eprintf "%a@." Join_analysis.print join_analysis;
               match
                 Join_analysis.simple_refined_at_join join_analysis
                   (DE.typing_env denv) scrutinee
